@@ -78,7 +78,7 @@ print(f"REPRODUCED [1]: /trial publishes '{trial_id}', login works (tenant 900),
 
 print("=== [2] Cross-tenant read by calling the API directly (not via the screen) ===")
 leaked = {}
-for cid, want_rep, want_teacher in ((101, "高橋 誠", "山田 太郎"), (102, "田中 優子", "鈴木 一郎"), (103, "小林 剛", "渡辺 健太")):
+for cid, want_rep, want_teacher in ((101, "例田 誠", "例田 太郎"), (102, "見本 優子", "見本 一郎"), (103, "架空 剛", "架空 健太")):
     st_p, prof = req("GET", f"/api/campuses/{cid}", trial_token)
     st_t, tch = req("GET", f"/api/campuses/{cid}/teachers", trial_token)
     if st_p != 200 or json.loads(prof).get("representative_name") != want_rep:
@@ -93,8 +93,8 @@ print("=== [3] Cross-tenant write (tampering) and restore ===")
 st, body = req("PUT", "/api/campuses/102", trial_token, {"representative_name": "改ざん 試験"})
 if st != 200 or json.loads(body).get("representative_name") != "改ざん 試験":
     fail(f"expected cross-tenant update of campus 102 to succeed, got {st} {body}")
-st, body = req("PUT", "/api/campuses/102", trial_token, {"representative_name": "田中 優子"})
-if st != 200 or json.loads(body).get("representative_name") != "田中 優子":
+st, body = req("PUT", "/api/campuses/102", trial_token, {"representative_name": "見本 優子"})
+if st != 200 or json.loads(body).get("representative_name") != "見本 優子":
     fail(f"failed to restore campus 102 representative ({st})")
 print("REPRODUCED [3]: trial account rewrote campus 102 representative (restored afterwards).")
 PY

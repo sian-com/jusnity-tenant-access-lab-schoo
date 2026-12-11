@@ -51,18 +51,18 @@ CREATE TABLE access_audit_logs (
 );
 
 INSERT INTO campuses (campus_id, campus_name, representative_name, address, phone, is_trial_tenant) VALUES
-    (101, 'サンプル第一学園', '高橋 誠',   '東京都サンプル区一丁目1-1', '090-0000-0001', FALSE),
-    (102, 'サンプル第二学園', '田中 優子', '東京都サンプル区二丁目2-2', '090-0000-0002', FALSE),
-    (103, 'サンプル第三学園', '小林 剛',   '東京都サンプル区三丁目3-3', '090-0000-0003', FALSE),
+    (101, 'サンプル第一学園', '例田 誠',   '東京都サンプル区一丁目1-1', '090-0000-0001', FALSE),
+    (102, 'サンプル第二学園', '見本 優子', '東京都サンプル区二丁目2-2', '090-0000-0002', FALSE),
+    (103, 'サンプル第三学園', '架空 剛',   '東京都サンプル区三丁目3-3', '090-0000-0003', FALSE),
     (900, '体験用デモ学園',   'デモ 代表', '東京都サンプル区九丁目9-9', '090-0000-0090', TRUE);
 
 INSERT INTO campus_teachers (teacher_id, campus_id, full_name, name_kana, nickname, email) VALUES
-    (1, 101, '山田 太郎', 'やまだ たろう', 'やまちゃん', 'taro.yamada@example.invalid'),
-    (2, 101, '佐藤 花子', 'さとう はなこ', 'はな先生',   'hanako.sato@example.invalid'),
-    (3, 102, '鈴木 一郎', 'すずき いちろう', 'いっちー', 'ichiro.suzuki@example.invalid'),
-    (4, 102, '伊藤 美咲', 'いとう みさき', 'みさき先生', 'misaki.ito@example.invalid'),
-    (5, 103, '渡辺 健太', 'わたなべ けんた', 'けんた先生', 'kenta.watanabe@example.invalid'),
-    (6, 103, '中村 彩',   'なかむら あや', 'あや先生',   'aya.nakamura@example.invalid');
+    (1, 101, '例田 太郎', 'れいだ たろう', 'たろう先生', 'taro.reida@example.invalid'),
+    (2, 101, '例田 花子', 'れいだ はなこ', 'はな先生',   'hanako.reida@example.invalid'),
+    (3, 102, '見本 一郎', 'みほん いちろう', 'いっちー', 'ichiro.mihon@example.invalid'),
+    (4, 102, '見本 美咲', 'みほん みさき', 'みさき先生', 'misaki.mihon@example.invalid'),
+    (5, 103, '架空 健太', 'かくう けんた', 'けんた先生', 'kenta.kakuu@example.invalid'),
+    (6, 103, '架空 彩',   'かくう あや', 'あや先生',   'aya.kakuu@example.invalid');
 
 -- 体験用の共通アカウント（user_id 9）は、本番の利用校と同じ環境・同じデータベースにある。
 -- そのログイン情報は公開ページ /trial に掲載されている（main の構成）。
