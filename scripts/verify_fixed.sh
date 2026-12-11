@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# solution（多層修正済み）の答え合わせ。4つの層をそれぞれ独立に検証し、層の中の個々の修正
-# （所属校の照合・役割の確認・DB ロールの表/列/操作の権限・アカウント停止・シードでのセッション失効・
-# セッション確認の revoked_at と is_active・監査の記録と追記専用の権限）を1つ戻しても失敗するように作ってある。
+# solution（多層修正済み）の答え合わせ（solution 専用。main で自分が直した実装の確認には使えない）。
+# 4つの層をそれぞれ独立に検証し、層の中の主要な修正（所属校の照合・役割の確認・DB ロールの表/列/操作の権限・
+# アカウント停止・シードでのセッション失効・セッション確認の revoked_at と is_active・監査の記録と追記専用の権限）は、
+# 1つ戻すと失敗するように作ってある。ただし、照合を済ませた後の検索条件に使う campus_id
+# （ログイン利用者の値か URL の値か）は照合済みで同じ値になるため、外からの振る舞いでは区別できず対象外。
 # 正常系が壊れていないことも確かめる。
 set -euo pipefail
 
@@ -10,7 +12,15 @@ PORT="${LAB_PORT:-21380}"
 BASE_URL="http://127.0.0.1:${PORT}"
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+# 途中で失敗しても、[3c] で一時停止した admin_c（user_id 4）を必ず有効に戻す（再実行で紛らわしい失敗にしない）
+cleanup() {
+  if [[ -f "$TMP_DIR/admin_c_suspended" ]]; then
+    docker compose exec -T db psql -U postgres -d lms_portal -v ON_ERROR_STOP=1 -t -A \
+      -c "UPDATE lab_users SET is_active = TRUE WHERE user_id = 4;" > /dev/null 2>&1 || true
+  fi
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
 
 echo "=== [0] Waiting for service readiness (${BASE_URL}/ready) ==="
 ready_ok=0
@@ -184,6 +194,8 @@ with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
         ("update_campus_phone", "UPDATE campuses SET phone = phone WHERE campus_id = 103"),
         # 最小権限：表・列・操作を絞ってあるので、次はすべて 42501
         ("delete_campus", "DELETE FROM campuses WHERE campus_id = 103"),
+        ("insert_campus", "INSERT INTO campuses (campus_id, campus_name, representative_name, address, phone) "
+                          "VALUES (999, 'x', 'x', 'x', 'x')"),
         ("update_campus_name", "UPDATE campuses SET campus_name = 'x' WHERE campus_id = 103"),
         ("update_campus_trial_flag", "UPDATE campuses SET is_trial_tenant = TRUE WHERE campus_id = 103"),
         ("update_teacher", "UPDATE campus_teachers SET email = 'x' WHERE teacher_id = 5"),
@@ -191,6 +203,7 @@ with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
         ("insert_user", "INSERT INTO lab_users (user_id, email, password_hash, campus_id, role, display_name) "
                         "VALUES (99, 'x@example.invalid', 'x', 103, 'campus_admin', 'x')"),
         ("delete_session", "DELETE FROM user_sessions"),
+        ("update_session_user", "UPDATE user_sessions SET user_id = 1 WHERE session_token = 'sess-trial-preexisting-0001'"),
     ):
         try:
             with conn.transaction():
@@ -203,14 +216,14 @@ with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
 print(",".join(out))
 PY
 )"
-want_priv="update_campus_phone=ALLOWED,delete_campus=42501,update_campus_name=42501,update_campus_trial_flag=42501,update_teacher=42501,update_user=42501,insert_user=42501,delete_session=42501"
+want_priv="update_campus_phone=ALLOWED,delete_campus=42501,insert_campus=42501,update_campus_name=42501,update_campus_trial_flag=42501,update_teacher=42501,update_user=42501,insert_user=42501,delete_session=42501,update_session_user=42501"
 if [[ "$db_priv" != "$want_priv" ]]; then
   echo "FAIL: app DB role privileges are not least-privilege" >&2
   echo "  expected: ${want_priv}" >&2
   echo "  got:      ${db_priv}" >&2
   exit 1
 fi
-echo "PASS [2]: 4 rejected writes (2 cross-tenant 404, 1 teacher 403, 1 unauthenticated 401) left campuses unchanged; own-campus update by the admin persisted (updated_by=1) and restored; app DB role is limited to the needed tables/columns/operations (7 statements -> 42501)."
+echo "PASS [2]: 4 rejected writes (2 cross-tenant 404, 1 teacher 403, 1 unauthenticated 401) left campuses unchanged; own-campus update by the admin persisted (updated_by=1) and restored; app DB role is limited to the needed tables/columns/operations (9 statements -> 42501)."
 
 echo "=== [3] Layer 3 (account/session): shared trial account unpublished and stopped, stale/logged-out sessions rejected ==="
 python3 - "$BASE_URL" "$TMP_DIR" <<'PY'
@@ -278,6 +291,7 @@ t = json.loads((tmp / "tokens.json").read_text(encoding="utf-8"))
 t["admin_c"] = tok
 (tmp / "tokens.json").write_text(json.dumps(t), encoding="utf-8")
 PY
+touch "$TMP_DIR/admin_c_suspended"
 suspended="$(psql_q "WITH u AS (UPDATE lab_users SET is_active = FALSE WHERE user_id = 4 RETURNING user_id) SELECT user_id FROM u;")"
 if [[ "$suspended" != "4" ]]; then
   echo "FAIL: could not suspend admin_c for the test (got '${suspended}')" >&2
@@ -297,6 +311,7 @@ if st != 401 or body_json(body) != {"detail": "authentication_required"}:
     fail(f"session of a suspended account still accepted by campus API: {st} {body[:200]}")
 PY
 psql_q "UPDATE lab_users SET is_active = TRUE WHERE user_id = 4;" > /dev/null
+rm -f "$TMP_DIR/admin_c_suspended"
 echo "PASS [3c]: suspending an account (is_active = FALSE) immediately invalidates its existing session (-> 401)."
 
 echo "=== [4] Layer 4 (audit): exact 1-to-1 audit rows for this run, no PII/tokens, append-only for the app role ==="
