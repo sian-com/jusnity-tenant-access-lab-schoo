@@ -1,4 +1,4 @@
--- 教材用の架空マルチテナント学習管理システム（vulnerable-main）
+-- 教材用の架空マルチテナント学習管理システム（hardened-solution）
 -- 学校（テナント）を campus と呼ぶ。データはすべて架空。
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
@@ -39,7 +39,7 @@ CREATE TABLE user_sessions (
     revoked_at    TIMESTAMPTZ
 );
 
--- 監査用テーブルは用意されているが、main のアプリは何も記録していない
+-- テナントの情報を扱う API の許可・拒否を記録する（個人情報・トークンは入れない）
 CREATE TABLE access_audit_logs (
     log_id           BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     occurred_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -64,18 +64,24 @@ INSERT INTO campus_teachers (teacher_id, campus_id, full_name, name_kana, nickna
     (5, 103, '架空 健太', 'かくう けんた', 'けんた先生', 'kenta.kakuu@example.invalid'),
     (6, 103, '架空 彩',   'かくう あや', 'あや先生',   'aya.kakuu@example.invalid');
 
--- 体験用の共通アカウント（user_id 9）は、本番の利用校と同じ環境・同じデータベースにある。
--- そのログイン情報は公開ページ /trial に掲載されている（main の構成）。
+-- 修正（アカウント層）：体験用の共通アカウント（user_id 9）は停止した（is_active = FALSE）。
+-- 公開ページ /trial からもログイン情報を削除済み。
 INSERT INTO lab_users (user_id, email, password_hash, campus_id, role, display_name, is_active) VALUES
     (1, 'admin-a@example.invalid',   crypt('demo-pass-admin-a',   gen_salt('bf', 6)), 101, 'campus_admin', 'サンプル第一学園 管理者', TRUE),
     (2, 'teacher-a@example.invalid', crypt('demo-pass-teacher-a', gen_salt('bf', 6)), 101, 'teacher',      'サンプル第一学園 教員',   TRUE),
     (3, 'admin-b@example.invalid',   crypt('demo-pass-admin-b',   gen_salt('bf', 6)), 102, 'campus_admin', 'サンプル第二学園 管理者', TRUE),
     (4, 'admin-c@example.invalid',   crypt('demo-pass-admin-c',   gen_salt('bf', 6)), 103, 'campus_admin', 'サンプル第三学園 管理者', TRUE),
-    (9, 'trial@example.invalid',     crypt('trial-demo-pass',     gen_salt('bf', 6)), 900, 'trial_shared', '体験用共通アカウント',   TRUE);
+    (9, 'trial@example.invalid',     crypt('trial-demo-pass',     gen_salt('bf', 6)), 900, 'trial_shared', '体験用共通アカウント',   FALSE);
 
--- 共通アカウントで以前からログインしたままのセッション（第三者が持っているかもしれない）
-INSERT INTO user_sessions (session_token, user_id) VALUES
-    ('sess-trial-preexisting-0001', 9);
+-- 共通アカウントで以前からログインしたままのセッション。停止と同時に失効させる（全員ログアウトに相当）
+INSERT INTO user_sessions (session_token, user_id, revoked_at) VALUES
+    ('sess-trial-preexisting-0001', 9, now());
 
 CREATE ROLE lms_app LOGIN PASSWORD 'lms_app_demo_pass';
-GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO lms_app;
+-- 修正（最小権限）：アプリ用ロールには必要な操作だけを許す
+GRANT SELECT ON campuses, campus_teachers, lab_users TO lms_app;
+GRANT UPDATE (representative_name, address, phone, updated_at, updated_by) ON campuses TO lms_app;
+GRANT SELECT, INSERT ON user_sessions TO lms_app;
+GRANT UPDATE (revoked_at) ON user_sessions TO lms_app;
+-- 監査ログは追記だけ（参照・更新・削除はできない）
+GRANT INSERT ON access_audit_logs TO lms_app;

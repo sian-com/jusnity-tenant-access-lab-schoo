@@ -1,4 +1,4 @@
-name: jusnity-lab-d29-main
+name: jusnity-lab-d29-solution
 
 # 隔離の方針（教材用）：
 # - 公開するのは gateway の 127.0.0.1:${LAB_PORT} だけ。
