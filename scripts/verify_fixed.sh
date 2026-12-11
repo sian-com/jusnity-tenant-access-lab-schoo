@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# solution（多層修正済み）の答え合わせ。4つの層をそれぞれ独立に検証し、
-# どの層の修正を1つ戻しても失敗するように作ってある。正常系が壊れていないことも確かめる。
+# solution（多層修正済み）の答え合わせ。4つの層をそれぞれ独立に検証し、層の中の個々の修正
+# （所属校の照合・役割の確認・DB ロールの表/列/操作の権限・アカウント停止・シードでのセッション失効・
+# セッション確認の revoked_at と is_active・監査の記録と追記専用の権限）を1つ戻しても失敗するように作ってある。
+# 正常系が壊れていないことも確かめる。
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -133,6 +135,10 @@ for tok, path, payload in (("admin_a", "/api/campuses/102", {"representative_nam
     st, body = req(base, "PUT", path, t[tok], payload)
     if st != 404 or body_json(body) != {"detail": "not_found"}:
         fail(f"expected 404 not_found for cross-tenant PUT {tok} {path}, got {st} {body[:200]}")
+# 操作単位の最小権限：自校でも教員は学校情報を更新できない
+st, body = req(base, "PUT", "/api/campuses/101", t["teacher_a"], {"address": "改ざん 住所"})
+if st != 403 or body_json(body) != {"detail": "forbidden_role"}:
+    fail(f"expected 403 forbidden_role for own-campus PUT by teacher_a, got {st} {body[:200]}")
 st, body = req(base, "PUT", "/api/campuses/101", None, {"phone": "090-0000-0098"})
 if st != 401 or body_json(body) != {"detail": "authentication_required"}:
     fail(f"expected 401 for unauthenticated PUT, got {st} {body[:200]}")
@@ -169,24 +175,42 @@ st, body = req(base, "PUT", "/api/campuses/101", t["admin_a"], {"phone": "090-00
 if st != 200 or (body_json(body) or {}).get("phone") != "090-0000-0001":
     fail(f"restoring campus 101 phone failed: {st} {body[:200]}")
 PY
-del_code="$(docker compose exec -T api python3 - <<'PY'
+db_priv="$(docker compose exec -T api python3 - <<'PY'
 import os, psycopg
-try:
-    with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
-        with conn.transaction():
-            conn.execute("DELETE FROM campuses WHERE campus_id = 103")
-            raise RuntimeError("rollback")
-except psycopg.Error as e:
-    print(e.sqlstate)
-except RuntimeError:
-    print("ALLOWED")
+out = []
+with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
+    for label, sql in (
+        # 対照：アプリが使う列の更新は許される（ロールバックするので値は変わらない）
+        ("update_campus_phone", "UPDATE campuses SET phone = phone WHERE campus_id = 103"),
+        # 最小権限：表・列・操作を絞ってあるので、次はすべて 42501
+        ("delete_campus", "DELETE FROM campuses WHERE campus_id = 103"),
+        ("update_campus_name", "UPDATE campuses SET campus_name = 'x' WHERE campus_id = 103"),
+        ("update_campus_trial_flag", "UPDATE campuses SET is_trial_tenant = TRUE WHERE campus_id = 103"),
+        ("update_teacher", "UPDATE campus_teachers SET email = 'x' WHERE teacher_id = 5"),
+        ("update_user", "UPDATE lab_users SET is_active = TRUE WHERE user_id = 9"),
+        ("insert_user", "INSERT INTO lab_users (user_id, email, password_hash, campus_id, role, display_name) "
+                        "VALUES (99, 'x@example.invalid', 'x', 103, 'campus_admin', 'x')"),
+        ("delete_session", "DELETE FROM user_sessions"),
+    ):
+        try:
+            with conn.transaction():
+                conn.execute(sql)
+                raise RuntimeError("rollback")
+        except psycopg.Error as e:
+            out.append(f"{label}={e.sqlstate}")
+        except RuntimeError:
+            out.append(f"{label}=ALLOWED")
+print(",".join(out))
 PY
 )"
-if [[ "$del_code" != "42501" ]]; then
-  echo "FAIL: expected app DB role DELETE on campuses to be denied with 42501, got '${del_code}'" >&2
+want_priv="update_campus_phone=ALLOWED,delete_campus=42501,update_campus_name=42501,update_campus_trial_flag=42501,update_teacher=42501,update_user=42501,insert_user=42501,delete_session=42501"
+if [[ "$db_priv" != "$want_priv" ]]; then
+  echo "FAIL: app DB role privileges are not least-privilege" >&2
+  echo "  expected: ${want_priv}" >&2
+  echo "  got:      ${db_priv}" >&2
   exit 1
 fi
-echo "PASS [2]: 3 rejected writes left campuses unchanged; own-campus update persisted (updated_by=1) and restored; DB role cannot DELETE campuses (42501)."
+echo "PASS [2]: 4 rejected writes (2 cross-tenant 404, 1 teacher 403, 1 unauthenticated 401) left campuses unchanged; own-campus update by the admin persisted (updated_by=1) and restored; app DB role is limited to the needed tables/columns/operations (7 statements -> 42501)."
 
 echo "=== [3] Layer 3 (account/session): shared trial account unpublished and stopped, stale/logged-out sessions rejected ==="
 python3 - "$BASE_URL" "$TMP_DIR" <<'PY'
@@ -229,8 +253,51 @@ if st != 401:
 st, body = req(base, "GET", "/api/campuses/101", tok)
 if st != 401 or body_json(body) != {"detail": "authentication_required"}:
     fail(f"logged-out session still accepted by campus API: {st} {body[:200]}")
-print("PASS [3]: no trial password on / or /trial; trial login -> 401; stale trial session -> 401; logout revokes server-side; regular login works.")
+print("PASS [3a]: no trial password on / or /trial; trial login -> 401; stale trial session -> 401; logout revokes server-side; regular login works.")
 PY
+trial_state="$(psql_q "SELECT u.is_active::text || '|' || (s.revoked_at IS NOT NULL)::text FROM lab_users u JOIN user_sessions s ON s.user_id = u.user_id WHERE s.session_token = 'sess-trial-preexisting-0001';")"
+if [[ "$trial_state" != "false|true" ]]; then
+  echo "FAIL: expected trial account stopped and its pre-existing session revoked in the DB (is_active|revoked = 'false|true', got '${trial_state}')" >&2
+  exit 1
+fi
+echo "PASS [3b]: in the DB the shared trial account is stopped and its pre-existing session is revoked."
+# アカウントをあとで停止した場合：セッションを失効させなくても、停止した時点でそのセッションは使えなくなる（is_active の確認）
+python3 - "$BASE_URL" "$TMP_DIR" <<'PY'
+import json, pathlib, sys
+sys.path.insert(0, sys.argv[2])
+from labhttp import req, fail, body_json
+base, tmp = sys.argv[1], pathlib.Path(sys.argv[2])
+st, body = req(base, "POST", "/api/login", body={"email": "admin-c@example.invalid", "password": "demo-pass-admin-c"})
+tok = (body_json(body) or {}).get("token")
+if st != 200 or not tok:
+    fail(f"login for admin_c failed: {st}")
+st, body = req(base, "GET", "/api/campuses/103", tok)
+if st != 200 or (body_json(body) or {}).get("campus_id") != 103:
+    fail(f"own campus profile 103 for admin_c before suspension: {st} {body[:200]}")
+t = json.loads((tmp / "tokens.json").read_text(encoding="utf-8"))
+t["admin_c"] = tok
+(tmp / "tokens.json").write_text(json.dumps(t), encoding="utf-8")
+PY
+suspended="$(psql_q "WITH u AS (UPDATE lab_users SET is_active = FALSE WHERE user_id = 4 RETURNING user_id) SELECT user_id FROM u;")"
+if [[ "$suspended" != "4" ]]; then
+  echo "FAIL: could not suspend admin_c for the test (got '${suspended}')" >&2
+  exit 1
+fi
+python3 - "$BASE_URL" "$TMP_DIR" <<'PY'
+import json, pathlib, sys
+sys.path.insert(0, sys.argv[2])
+from labhttp import req, fail, body_json
+base, tmp = sys.argv[1], pathlib.Path(sys.argv[2])
+tok = json.loads((tmp / "tokens.json").read_text(encoding="utf-8"))["admin_c"]
+st, _ = req(base, "GET", "/api/me", tok)
+if st != 401:
+    fail(f"session of a suspended account still accepted by /api/me: {st}")
+st, body = req(base, "GET", "/api/campuses/103", tok)
+if st != 401 or body_json(body) != {"detail": "authentication_required"}:
+    fail(f"session of a suspended account still accepted by campus API: {st} {body[:200]}")
+PY
+psql_q "UPDATE lab_users SET is_active = TRUE WHERE user_id = 4;" > /dev/null
+echo "PASS [3c]: suspending an account (is_active = FALSE) immediately invalidates its existing session (-> 401)."
 
 echo "=== [4] Layer 4 (audit): exact 1-to-1 audit rows for this run, no PII/tokens, append-only for the app role ==="
 psql_q "SELECT coalesce(json_agg(t ORDER BY log_id)::text, '[]') FROM (SELECT * FROM access_audit_logs WHERE log_id > ${start_max_id}) t;" > "$TMP_DIR/new_audits.json"
@@ -257,17 +324,21 @@ expected = [
     # [2] write
     (1, 101, 102, "update_profile", "denied_cross_tenant"),
     (3, 102, 103, "update_profile", "denied_cross_tenant"),
+    (2, 101, 101, "update_profile", "denied_role"),
     (None, None, 101, "update_profile", "denied_unauthenticated"),
     (1, 101, 101, "update_profile", "allowed"),
     (1, 101, 101, "update_profile", "allowed"),
     # [3] stale trial session / logged-out session
     (None, None, 900, "read_profile", "denied_unauthenticated"),
     (None, None, 101, "read_profile", "denied_unauthenticated"),
+    # [3c] admin_c before / after suspension
+    (4, 103, 103, "read_profile", "allowed"),
+    (None, None, 103, "read_profile", "denied_unauthenticated"),
 ]
 actual = [(r.get("actor_user_id"), r.get("actor_campus_id"), r.get("target_campus_id"), r.get("action"), r.get("decision")) for r in rows]
 if actual != expected:
     fail(f"audit rows mismatch\nexpected ({len(expected)}): {expected}\nactual   ({len(actual)}): {actual}")
-markers = ["例田 太郎", "例田 花子", "見本 一郎", "見本 美咲", "架空 健太", "架空 彩", "例田 誠", "見本 優子", "架空 剛",
+markers = ["例田 太郎", "例田 花子", "見本 一郎", "見本 美咲", "架空 健太", "架空 彩", "例田 誠", "見本 優子", "架空 剛", "改ざん",
            "@example.invalid", "090-0000-", "東京都サンプル区", "demo-pass", "trial-demo-pass", "sess-trial", "invalid-token-xyz"]
 markers += list(tokens.values())
 for m in markers:
@@ -298,5 +369,41 @@ if [[ "$priv" != "select=42501,update=42501,delete=42501" ]]; then
   exit 1
 fi
 echo "PASS [4b]: app DB role cannot SELECT/UPDATE/DELETE access_audit_logs (42501)."
+
+echo "=== [5] Operations: revoke every session at once (log everyone out) ==="
+python3 - "$BASE_URL" "$TMP_DIR" <<'PY'
+import json, pathlib, sys
+sys.path.insert(0, sys.argv[2])
+from labhttp import req, fail, body_json
+base, tmp = sys.argv[1], pathlib.Path(sys.argv[2])
+st, body = req(base, "POST", "/api/login", body={"email": "admin-b@example.invalid", "password": "demo-pass-admin-b"})
+tok = (body_json(body) or {}).get("token")
+if st != 200 or not tok:
+    fail(f"login for admin_b failed: {st}")
+(tmp / "fresh.txt").write_text(tok, encoding="utf-8")
+PY
+./scripts/revoke_all_sessions.sh
+active_left="$(psql_q "SELECT count(*) FROM user_sessions WHERE revoked_at IS NULL;")"
+if [[ "$active_left" != "0" ]]; then
+  echo "FAIL: ${active_left} session(s) still active after revoke_all_sessions.sh" >&2
+  exit 1
+fi
+python3 - "$BASE_URL" "$TMP_DIR" <<'PY'
+import json, pathlib, sys
+sys.path.insert(0, sys.argv[2])
+from labhttp import req, fail, body_json
+base, tmp = sys.argv[1], pathlib.Path(sys.argv[2])
+t = json.loads((tmp / "tokens.json").read_text(encoding="utf-8"))
+for name, tok in (("fresh admin_b", (tmp / "fresh.txt").read_text(encoding="utf-8")), ("setup admin_a", t["admin_a"])):
+    st, _ = req(base, "GET", "/api/me", tok)
+    if st != 401:
+        fail(f"{name} session still accepted after revoking all sessions: {st}")
+st, body = req(base, "POST", "/api/login", body={"email": "admin-a@example.invalid", "password": "demo-pass-admin-a"})
+tok = (body_json(body) or {}).get("token")
+st2, _ = req(base, "GET", "/api/me", tok)
+if st != 200 or not tok or st2 != 200:
+    fail(f"login after revoking all sessions failed: {st} {st2}")
+print("PASS [5]: every session revoked server-side (old tokens -> 401); users can log in again.")
+PY
 
 echo "ALL FIXED VERIFICATION CHECKS PASSED"

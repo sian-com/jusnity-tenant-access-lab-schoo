@@ -82,8 +82,12 @@ def audit(user, target_campus_id: int, action: str, decision: str) -> None:
         )
 
 
-def authorize_campus(authorization: str | None, campus_id: int, action: str):
-    """テナントの情報を扱うすべての API で、サーバー側で所属校を照合する（既定は拒否）。"""
+def authorize_campus(authorization: str | None, campus_id: int, action: str, roles: tuple[str, ...] | None = None):
+    """テナントの情報を扱うすべての API で、サーバー側で所属校を照合する（既定は拒否）。
+
+    roles を渡した操作は、所属校が一致しても、その役割の利用者にだけ許す（操作単位の最小権限）。
+    監査ログの「許可」は認可判定の結果であり、その後の処理の成否ではない。
+    """
     user = current_user(authorization)
     if user is None:
         audit(None, campus_id, action, "denied_unauthenticated")
@@ -92,6 +96,10 @@ def authorize_campus(authorization: str | None, campus_id: int, action: str):
         # 他校・存在しない学校は同じ 404 にして、学校 ID の有無を推測させない
         audit(user, campus_id, action, "denied_cross_tenant")
         raise HTTPException(status_code=404, detail="not_found")
+    if roles is not None and user["role"] not in roles:
+        # 自校でも、この操作を許されていない役割（教員など）は 403
+        audit(user, campus_id, action, "denied_role")
+        raise HTTPException(status_code=403, detail="forbidden_role")
     audit(user, campus_id, action, "allowed")
     return user
 
@@ -223,7 +231,8 @@ def campus_teachers(campus_id: int, authorization: str | None = Header(default=N
 
 @app.put("/api/campuses/{campus_id}")
 def update_campus(campus_id: int, body: CampusUpdate, authorization: str | None = Header(default=None)):
-    user = authorize_campus(authorization, campus_id, "update_profile")
+    # 学校情報の更新は自校の管理者だけ（教員は自校でも更新できない）
+    user = authorize_campus(authorization, campus_id, "update_profile", roles=("campus_admin",))
     fields = body.model_dump(exclude_none=True)
     if not fields:
         raise HTTPException(status_code=400, detail="no_fields")
